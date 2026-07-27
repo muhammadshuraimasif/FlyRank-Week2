@@ -1,21 +1,14 @@
 const express = require('express');
 const swaggerUi = require('swagger-ui-express');
 const openapiSpec = require('./openapi.json');
+const db = require('./db');
 
 const app = express();
 const PORT = 3000;
 
 app.use(express.json());
 
-// ---- In-memory "database" (Stage 2) ----
-let tasks = [
-  { id: 1, title: 'Buy milk', done: false },
-  { id: 2, title: 'Walk the dog', done: false },
-  { id: 3, title: 'Finish assignment', done: true }
-];
-let nextId = 4;
-
-// ---- Stage 1: root + health ----
+// ---- Root + health ----
 app.get('/', (req, res) => {
   res.json({
     name: 'Task API',
@@ -28,37 +21,36 @@ app.get('/health', (req, res) => {
   res.json({ status: 'ok' });
 });
 
-// ---- Stage 2: Read ----
+// ---- Read ----
 app.get('/tasks', (req, res) => {
+  const tasks = db.prepare('SELECT * FROM tasks').all();
   res.json(tasks);
 });
 
 app.get('/tasks/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const task = tasks.find(t => t.id === id);
+  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id);
   if (!task) {
-    return res.status(404).json({ error: `Task ${id} not found` });
+    return res.status(404).json({ error: `Task ${req.params.id} not found` });
   }
   res.json(task);
 });
 
-// ---- Stage 3: Create ----
+// ---- Create ----
 app.post('/tasks', (req, res) => {
   const { title } = req.body || {};
   if (!title || typeof title !== 'string' || title.trim() === '') {
     return res.status(400).json({ error: 'title is required and cannot be empty' });
   }
-  const newTask = { id: nextId++, title: title.trim(), done: false };
-  tasks.push(newTask);
+  const result = db.prepare('INSERT INTO tasks (title, done) VALUES (?, ?)').run(title.trim(), 0);
+  const newTask = db.prepare('SELECT * FROM tasks WHERE id = ?').get(result.lastInsertRowid);
   res.status(201).json(newTask);
 });
 
-// ---- Stage 4: Update & Delete ----
+// ---- Update & Delete ----
 app.put('/tasks/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const task = tasks.find(t => t.id === id);
+  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id);
   if (!task) {
-    return res.status(404).json({ error: `Task ${id} not found` });
+    return res.status(404).json({ error: `Task ${req.params.id} not found` });
   }
 
   const { title, done } = req.body || {};
@@ -72,40 +64,33 @@ app.put('/tasks/:id', (req, res) => {
     return res.status(400).json({ error: 'done must be true or false' });
   }
 
-  if (title !== undefined) task.title = title.trim();
-  if (done !== undefined) task.done = done;
+  const newTitle = title !== undefined ? title.trim() : task.title;
+  const newDone = done !== undefined ? (done ? 1 : 0) : task.done;
 
-  res.json(task);
+  db.prepare('UPDATE tasks SET title = ?, done = ? WHERE id = ?').run(newTitle, newDone, req.params.id);
+  const updated = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id);
+  res.json(updated);
 });
 
 app.delete('/tasks/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const index = tasks.findIndex(t => t.id === id);
-  if (index === -1) {
-    return res.status(404).json({ error: `Task ${id} not found` });
+  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id);
+  if (!task) {
+    return res.status(404).json({ error: `Task ${req.params.id} not found` });
   }
-  tasks.splice(index, 1);
+  db.prepare('DELETE FROM tasks WHERE id = ?').run(req.params.id);
   res.status(204).send();
 });
 
 // ---- Bonus extras ----
 app.get('/stats', (req, res) => {
-  const total = tasks.length;
-  const done = tasks.filter(t => t.done).length;
+  const total = db.prepare('SELECT COUNT(*) AS count FROM tasks').get().count;
+  const done = db.prepare('SELECT COUNT(*) AS count FROM tasks WHERE done = 1').get().count;
   res.json({ total, done, open: total - done });
 });
 
-app.post('/reset', (req, res) => {
-  tasks = [
-    { id: 1, title: 'Buy milk', done: false },
-    { id: 2, title: 'Walk the dog', done: false },
-    { id: 3, title: 'Finish assignment', done: true }
-  ];
-  nextId = 4;
-  res.json({ status: 'reset', tasks });
-});
+// Note: /reset no longer makes sense as an in-memory reset — see note below
 
-// ---- Stage 5: Swagger UI ----
+// ---- Swagger UI ----
 app.use('/docs', swaggerUi.serve, swaggerUi.setup(openapiSpec));
 
 app.listen(PORT, () => {
