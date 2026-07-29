@@ -1,10 +1,10 @@
 const express = require('express');
 const swaggerUi = require('swagger-ui-express');
 const openapiSpec = require('./openapi.json');
-const db = require('./db');
+const pool = require('./db');
 
 const app = express();
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
 
@@ -22,13 +22,14 @@ app.get('/health', (req, res) => {
 });
 
 // ---- Read ----
-app.get('/tasks', (req, res) => {
-  const tasks = db.prepare('SELECT * FROM tasks').all();
-  res.json(tasks);
+app.get('/tasks', async (req, res) => {
+  const result = await pool.query('SELECT * FROM tasks ORDER BY id');
+  res.json(result.rows);
 });
 
-app.get('/tasks/:id', (req, res) => {
-  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id);
+app.get('/tasks/:id', async (req, res) => {
+  const result = await pool.query('SELECT * FROM tasks WHERE id = $1', [req.params.id]);
+  const task = result.rows[0];
   if (!task) {
     return res.status(404).json({ error: `Task ${req.params.id} not found` });
   }
@@ -36,19 +37,22 @@ app.get('/tasks/:id', (req, res) => {
 });
 
 // ---- Create ----
-app.post('/tasks', (req, res) => {
+app.post('/tasks', async (req, res) => {
   const { title } = req.body || {};
   if (!title || typeof title !== 'string' || title.trim() === '') {
     return res.status(400).json({ error: 'title is required and cannot be empty' });
   }
-  const result = db.prepare('INSERT INTO tasks (title, done) VALUES (?, ?)').run(title.trim(), 0);
-  const newTask = db.prepare('SELECT * FROM tasks WHERE id = ?').get(result.lastInsertRowid);
-  res.status(201).json(newTask);
+  const result = await pool.query(
+    'INSERT INTO tasks (title, done) VALUES ($1, $2) RETURNING *',
+    [title.trim(), false]
+  );
+  res.status(201).json(result.rows[0]);
 });
 
 // ---- Update & Delete ----
-app.put('/tasks/:id', (req, res) => {
-  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id);
+app.put('/tasks/:id', async (req, res) => {
+  const existing = await pool.query('SELECT * FROM tasks WHERE id = $1', [req.params.id]);
+  const task = existing.rows[0];
   if (!task) {
     return res.status(404).json({ error: `Task ${req.params.id} not found` });
   }
@@ -65,30 +69,32 @@ app.put('/tasks/:id', (req, res) => {
   }
 
   const newTitle = title !== undefined ? title.trim() : task.title;
-  const newDone = done !== undefined ? (done ? 1 : 0) : task.done;
+  const newDone = done !== undefined ? done : task.done;
 
-  db.prepare('UPDATE tasks SET title = ?, done = ? WHERE id = ?').run(newTitle, newDone, req.params.id);
-  const updated = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id);
-  res.json(updated);
+  const result = await pool.query(
+    'UPDATE tasks SET title = $1, done = $2 WHERE id = $3 RETURNING *',
+    [newTitle, newDone, req.params.id]
+  );
+  res.json(result.rows[0]);
 });
 
-app.delete('/tasks/:id', (req, res) => {
-  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id);
-  if (!task) {
+app.delete('/tasks/:id', async (req, res) => {
+  const existing = await pool.query('SELECT * FROM tasks WHERE id = $1', [req.params.id]);
+  if (!existing.rows[0]) {
     return res.status(404).json({ error: `Task ${req.params.id} not found` });
   }
-  db.prepare('DELETE FROM tasks WHERE id = ?').run(req.params.id);
+  await pool.query('DELETE FROM tasks WHERE id = $1', [req.params.id]);
   res.status(204).send();
 });
 
 // ---- Bonus extras ----
-app.get('/stats', (req, res) => {
-  const total = db.prepare('SELECT COUNT(*) AS count FROM tasks').get().count;
-  const done = db.prepare('SELECT COUNT(*) AS count FROM tasks WHERE done = 1').get().count;
+app.get('/stats', async (req, res) => {
+  const totalResult = await pool.query('SELECT COUNT(*) AS count FROM tasks');
+  const doneResult = await pool.query('SELECT COUNT(*) AS count FROM tasks WHERE done = true');
+  const total = Number(totalResult.rows[0].count);
+  const done = Number(doneResult.rows[0].count);
   res.json({ total, done, open: total - done });
 });
-
-// Note: /reset no longer makes sense as an in-memory reset — see note below
 
 // ---- Swagger UI ----
 app.use('/docs', swaggerUi.serve, swaggerUi.setup(openapiSpec));
